@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, stat, symlink } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  readFile,
+  stat,
+  symlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
@@ -159,47 +166,6 @@ test("opens a private WAL database at the configured state path", async () => {
     assert.equal((await stat(override)).mode & 0o777, 0o755);
 });
 
-test("log completion migration leaves legacy terminal boundaries unknown", (t) => {
-  const database = memory(t, 49);
-  insertScan(database);
-  database.exec(
-    "UPDATE scans SET status = 'complete', completed_at = 'artifact-time', updated_at = 'later-edit'",
-  );
-
-  applyMigrations(database);
-
-  assert.deepEqual(
-    {
-      ...database
-        .prepare("SELECT completed_at, updated_at, log_completed_at FROM scans")
-        .get(),
-    },
-    {
-      completed_at: "artifact-time",
-      updated_at: "later-edit",
-      log_completed_at: null,
-    },
-  );
-});
-
-for (const version of [48, 50, 63]) {
-  test(`preserves terminal logs from preview migration ${version}`, (t) => {
-    const database = memory(t, version - 1);
-    const boundary = migrations.find((item) => item.version === 64)!;
-    applyMigrations(database, [{ ...boundary, version }]);
-    insertScan(database);
-    database.exec("UPDATE scans SET log_completed_at = 'saved-boundary'");
-    applyMigrations(database);
-    applyMigrations(database);
-    assertMigrationNames(database, version, 63, 64);
-    assert.equal(
-      database.prepare("SELECT log_completed_at FROM scans").get()
-        ?.log_completed_at,
-      "saved-boundary",
-    );
-  });
-}
-
 for (const previewVersion of [58, 59]) {
   test(`preserves the saved rubric from preview migration ${previewVersion}`, (t) => {
     const database = memory(t, previewVersion - 1);
@@ -227,109 +193,164 @@ for (const previewVersion of [58, 59]) {
   });
 }
 
-for (const { missingVersions, legacyCheckpoint, mainReader } of [
-  { missingVersions: [57], legacyCheckpoint: 0, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 47, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 47, mainReader: true },
-  { missingVersions: [], legacyCheckpoint: 48, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 50, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 52, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 53, mainReader: false },
-  { missingVersions: [], legacyCheckpoint: 54, mainReader: false },
-  { missingVersions: [43], legacyCheckpoint: 47, mainReader: false },
-  { missingVersions: [44, 45, 46], legacyCheckpoint: 47, mainReader: false },
-]) {
-  test(`retains checkpoint preview ${legacyCheckpoint} (missing ${missingVersions}, main reader ${mainReader})`, (t) => {
-    const sources = JSON.stringify({ "results.json": "retained-digest" });
-    const heads = JSON.stringify({ worker: "accepted-checkpoint" });
-    const context = JSON.stringify("Original discovery context");
-    let originalDiscoveryMigration: Record<string, unknown> | undefined;
-    let originalCheckpointMigration: Record<string, unknown> | undefined;
-    // The preview with checkpoint migration 53 also lacked migration 52.
-    const firstMissing = legacyCheckpoint === 53 ? 52 : legacyCheckpoint;
-    const old = memory(t);
-    applyMigrations(
-      old,
-      migrations
-        .filter(
-          ({ version }) =>
-            version <= 57 &&
-            !missingVersions.includes(version) &&
-            !(firstMissing && version >= firstMissing && version <= 56),
-        )
-        .map((item) =>
-          legacyCheckpoint && item.version === 57
-            ? { ...item, version: legacyCheckpoint }
-            : item,
-        ),
-    );
-    if (mainReader)
-      old.exec(
-        migrations.find((item) => item.version === 47)!.statements.join("\n"),
-      );
-    insertScan(old);
-    old.exec(`INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
-        workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
-        VALUES ('scan', 1, 'v1', 'failed', 'terminal', 1, 0, 7, 10, 'created', 'updated')`);
-    if (legacyCheckpoint !== 47 || mainReader) {
-      old
-        .prepare("UPDATE deep_scan_runs SET discovery_user_context_json = ?")
-        .run(context);
-      originalDiscoveryMigration = old
-        .prepare("SELECT * FROM schema_migrations WHERE version = 47")
-        .get();
-    }
-    old
-      .prepare(
-        "UPDATE scans SET status = 'failed', retained_source_digests_json = ?",
-      )
-      .run(sources);
-    if (!missingVersions.includes(57)) {
-      old
-        .prepare("UPDATE scans SET retained_checkpoint_heads_json = ?")
-        .run(heads);
-    }
-    originalCheckpointMigration = old
-      .prepare(
-        "SELECT name, applied_at FROM schema_migrations WHERE version = ?",
-      )
-      .get(legacyCheckpoint || 57);
-
-    applyMigrations(old);
-    assert.equal(
-      storedValue(old, "scans", "retained_checkpoint_heads_json"),
-      missingVersions.includes(57) ? null : heads,
-    );
-    assert.equal(
-      storedValue(old, "scans", "retained_source_digests_json"),
-      sources,
-    );
-    assert.equal(storedValue(old, "scans", "status"), "failed");
-    assert.equal(
-      storedValue(old, "deep_scan_runs", "discovery_user_context_json"),
-      legacyCheckpoint !== 47 || mainReader ? context : null,
-    );
-    assert.equal(
-      storedValue(old, "deep_scan_runs", "terminal_reviewed_surface_count"),
-      null,
-    );
-    if (originalCheckpointMigration)
-      assert.deepEqual(
-        old
-          .prepare(
-            "SELECT name, applied_at FROM schema_migrations WHERE version=57",
-          )
-          .get(),
-        originalCheckpointMigration,
-      );
-    if (legacyCheckpoint !== 47)
-      assert.deepEqual(
-        old.prepare("SELECT * FROM schema_migrations WHERE version=47").get(),
-        originalDiscoveryMigration,
-      );
-    assertMigrationNames(old, ...migrations.map((item) => item.version));
-  });
+interface HistoricalLayout {
+  through: number;
+  checkpoint?: number;
+  logBoundary?: number;
+  gaps?: number[];
+  restoredContext?: boolean;
 }
+
+const historicalLayouts: HistoricalLayout[] = [
+  { through: 56 },
+  { through: 57 },
+  { through: 46, checkpoint: 47 },
+  { through: 46, checkpoint: 47, restoredContext: true },
+  { through: 47, checkpoint: 48 },
+  { through: 49, checkpoint: 50 },
+  { through: 51, checkpoint: 52 },
+  { through: 51, checkpoint: 53 },
+  { through: 53, checkpoint: 54 },
+  { through: 46, checkpoint: 47, gaps: [43] },
+  { through: 46, checkpoint: 47, gaps: [44, 45, 46] },
+  { through: 49 },
+  { through: 63 },
+  { through: 47, logBoundary: 48 },
+  { through: 49, logBoundary: 50 },
+  { through: 62, logBoundary: 63 },
+];
+
+function storedRecords(db: DatabaseSync) {
+  return {
+    scans: db.prepare("SELECT * FROM scans ORDER BY id").all(),
+    run: db.prepare("SELECT * FROM deep_scan_runs").get()!,
+  };
+}
+
+const originalTime = "2026-07-01T00:00:00Z";
+const sourceDigests = `{"workers/review/result.json": "${"b".repeat(64)}"}`;
+const checkpointHeads = `{"workers/review": "workers/review/checkpoints/${"a".repeat(64)}.json"}`;
+
+function seedHistory(
+  path: string,
+  { through, checkpoint, logBoundary, gaps, restoredContext }: HistoricalLayout,
+) {
+  const selected = migrationsThrough(through).filter(
+    (item) => !gaps?.includes(item.version),
+  );
+  const migration = (version: number) =>
+    migrations.find((item) => item.version === version)!;
+  if (checkpoint) selected.push({ ...migration(57), version: checkpoint });
+  if (logBoundary) selected.push({ ...migration(64), version: logBoundary });
+  const db = new DatabaseSync(path);
+  try {
+    applyMigrations(db, selected);
+    // Some readers restored the v47 column without replacing the preview receipt.
+    if (restoredContext) db.exec(migration(47).statements.join("\n"));
+    db.exec(`
+      UPDATE schema_migrations SET applied_at = '${originalTime}';
+      INSERT INTO security_targets (id, current_path, display_name, created_at, updated_at)
+        VALUES ('target', 'target', 'Target', '${originalTime}', '${originalTime}');
+      INSERT INTO workspaces (id, created_at, updated_at)
+        VALUES ('legacy-workspace', '${originalTime}', '${originalTime}');
+      WITH rows(id, status, directory, completed, canceled, edited) AS (VALUES
+        ('running', 'running', '/legacy/scan', NULL, NULL, '${originalTime}'),
+        ('failed', 'failed', 'failed', NULL, NULL, '${originalTime}'),
+        ('complete', 'complete', '/legacy/complete', 'artifact-time', NULL, 'later-edit'),
+        ('failed-with-artifacts', 'failed', '/legacy/failed', 'artifact-time', NULL, 'later-edit'),
+        ('canceled', 'failed', '/legacy/canceled', 'artifact-time', 'cancel-time', 'later-edit')
+      )
+      INSERT INTO scans (id, workspace_id, target_id, target_path, target_revision, scope,
+        mode, scan_dir, status, phase, started_at, completed_at, canceled_at, created_at, updated_at)
+        SELECT id, 'legacy-workspace', 'target', '/legacy/target', 'legacy-revision', '.',
+          'deep', directory, status, 'discovery', '${originalTime}', completed, canceled, '${originalTime}', edited
+        FROM rows;
+      INSERT INTO deep_scan_runs (scan_id, schema_version, workflow_version, status, phase,
+        workers, subagents, stop_after_no_new, max_discovery_runs, created_at, updated_at)
+        VALUES ('failed', 1, 'v1', 'failed', 'terminal', 1, 0, 7, 10, '${originalTime}', '${originalTime}');
+    `);
+    db.prepare(
+      "UPDATE scans SET failure_message = 'Original stop reason.', retained_source_digests_json = ? WHERE id = 'failed'",
+    ).run(sourceDigests);
+    if (through >= 47 || restoredContext)
+      db.prepare(
+        "UPDATE deep_scan_runs SET discovery_user_context_json = ?",
+      ).run(JSON.stringify("Original discovery context"));
+    if (checkpoint || through >= 57)
+      db.prepare(
+        "UPDATE scans SET retained_checkpoint_heads_json = ? WHERE id = 'failed'",
+      ).run(checkpointHeads);
+    if (logBoundary)
+      db.exec(
+        "UPDATE scans SET log_completed_at = 'saved-boundary' WHERE id = 'running'",
+      );
+
+    const expected = storedRecords(db);
+    for (const scan of expected.scans) {
+      scan.log_completed_at ??= null;
+      scan.retained_checkpoint_heads_json ??= null;
+    }
+    expected.run.discovery_user_context_json ??= null;
+    expected.run.terminal_reviewed_surface_count = null;
+    expected.run.worker_usage_gap = 0;
+    return {
+      expected,
+      originalNames: new Set(selected.map((item) => item.name)),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test("checkpoint and log migrations preserve historical records", async (t) => {
+  const directory = await temporary.create("workbench-history-");
+  const fixtures = [];
+  for (const [index, layout] of historicalLayouts.entries()) {
+    const node = join(directory, `${index}-node.sqlite3`);
+    const python = join(directory, `${index}-python.sqlite3`);
+    const initial = seedHistory(node, layout);
+    await copyFile(node, python);
+    fixtures.push({ node, python, layout, ...initial });
+  }
+
+  for (const pass of [1, 2]) {
+    pythonMigrations(fixtures.map((fixture) => fixture.python));
+    for (const fixture of fixtures) {
+      const { expected, originalNames, layout } = fixture;
+      const failed = expected.scans.find((row) => row.id === "failed")!;
+      for (const engine of ["node", "python"] as const) {
+        await t.test(
+          `${engine} ${JSON.stringify(layout)}, pass ${pass}`,
+          (t) => {
+            const db = openRaw(t, fixture[engine]);
+            if (engine === "node") applyMigrations(db);
+            const ledger = engine === "node" ? migrations : workbenchMigrations;
+            const history = migrationHistory(db);
+            assert.deepEqual(
+              history.map((row) => [row.version, row.name]),
+              ledger.map((row) => [row.version, row.name]),
+            );
+            for (const row of history) {
+              if (originalNames.has(String(row.name)))
+                assert.equal(row.applied_at, originalTime, String(row.name));
+            }
+            const actual = storedRecords(db);
+            assert.equal(actual.scans.length, expected.scans.length);
+            for (const [index, row] of expected.scans.entries())
+              assert.partialDeepStrictEqual(actual.scans[index], row);
+            assert.partialDeepStrictEqual(actual.run, expected.run);
+            assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+            if (failed.retained_checkpoint_heads_json === null)
+              db.prepare(
+                "UPDATE scans SET retained_checkpoint_heads_json = ? WHERE id = 'failed'",
+              ).run(checkpointHeads);
+          },
+        );
+      }
+      failed.retained_checkpoint_heads_json = checkpointHeads;
+    }
+  }
+});
 
 function insertRunningWorker(database: DatabaseSync) {
   insertScan(database);

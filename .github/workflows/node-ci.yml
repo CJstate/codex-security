@@ -350,7 +350,7 @@ jobs:
     steps:
       - *checkout-repository
       - name: Install plugin dependencies and compile source checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/setup-tools
         with:
           compile: true
@@ -383,6 +383,10 @@ jobs:
         id: windows-temp
         shell: pwsh
         run: ./sdk/typescript/scripts/prepare-windows-test-root.ps1
+      - name: Test historical checkpoint and log migrations
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: plugins/codex-security/mcp-app
+        run: node --experimental-strip-types --test --test-name-pattern="checkpoint and log migrations" tests/test_workbench_database.ts
       - name: Test Python source contracts
         shell: bash
         env:
