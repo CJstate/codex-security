@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { cp, mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -81,7 +80,8 @@ const workspace = ["--workspace-id", "00000000-0000-4000-8000-000000000001"];
 const contextFlag = "--user-context-s";
 const invalid = Buffer.from([0xff]);
 const standard = ["--mode", "standard"];
-const create = ["create-workspace", ...workspace, contextFlag];
+const workspaceInput = [...workspace, contextFlag];
+const create = ["create-workspace", ...workspaceInput];
 
 async function workbench() {
   const root = await temporary.create("context-");
@@ -119,7 +119,7 @@ for (const [extra, status, diagnostic] of [
     const result = run([...create, ...extra], invalid);
     assert.equal(result.status, status, result.stderr);
     assert.ok(result.stderr.includes(diagnostic), result.stderr);
-    assert.ok(!existsSync(state));
+    await assert.rejects(stat(state), { code: "ENOENT" });
   });
 }
 
@@ -142,13 +142,7 @@ test("workspace context survives create, save and scan update", async () => {
   const created = "created\r\ncontext";
   const saved = "saved\rcontext";
   const updated = "updated\r\ncontext";
-  const save = [
-    "save-workspace",
-    ...workspace,
-    ...target,
-    ...standard,
-    contextFlag,
-  ];
+  const save = ["save-workspace", ...workspaceInput, ...target, ...standard];
   assert.equal(json(create, created).userContext, created);
   assert.equal(json(save, saved).userContext, saved);
   const { scanId } = json(["start-scan", ...workspace, ...scanRoot]).results;
@@ -156,8 +150,7 @@ test("workspace context survives create, save and scan update", async () => {
     "update-scan-context",
     "--scan-id",
     scanId,
-    ...workspace,
-    contextFlag,
+    ...workspaceInput,
   ];
   assert.equal(json(update, updated).scan.userContext, updated);
 });
