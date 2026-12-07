@@ -8,6 +8,8 @@ const documentation =
 const ordinarySource =
   /^(?:sdk\/typescript\/(?:src|tests-ts)|plugins\/codex-security\/mcp-app\/(?:src|tests))\/.*\.ts$/;
 const pythonTest = /^plugins\/codex-security\/tests\/test_[^/]*\.py$/;
+const databaseTest =
+  "plugins/codex-security/mcp-app/tests/test_workbench_database.ts";
 const sdkTest = /^sdk\/typescript\/tests-ts\/[^/]+\.test\.ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
@@ -90,9 +92,10 @@ export function selectChecks(paths, options) {
     compatibility.push({ os: "windows-latest", node: "22.13.0" });
     if (full) compatibility.push({ os: "windows-latest", node: "24" });
   }
+  const allPythonVersions = allUbuntuVersions || paths.includes(databaseTest);
   const pythonMatrix = [
     ...["3.10", "3.12", "3.14"]
-      .filter((version) => allUbuntuVersions || version === "3.12")
+      .filter((version) => allPythonVersions || version === "3.12")
       .map((version) => ({
         os: "ubuntu-latest",
         python: version,
