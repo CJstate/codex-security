@@ -19,6 +19,7 @@ import {
   migrations,
   migrationsThrough,
   openRaw,
+  pythonMigrations,
 } from "./workbench-database-fixture.ts";
 import { createTemporaryDirectories } from "./support/temporary-directories.ts";
 import workbenchMigrations from "../../shared/workbench-migrations.json" with { type: "json" };
@@ -1192,32 +1193,6 @@ test("retries a blocked schema upgrade after the active WAL writer commits", asy
     writer.close();
   }
 });
-
-function pythonMigrations(paths: string[]) {
-  const result = spawnSync(
-    process.env.PYTHON?.trim() || "python3",
-    [
-      "-I",
-      "-B",
-      "-c",
-      `
-import sqlite3, sys
-sys.path.insert(0,sys.argv[1])
-import workbench_db
-for path in sys.argv[2:]:
-    with sqlite3.connect(path) as database:
-        database.row_factory=sqlite3.Row
-        database.execute("PRAGMA foreign_keys = ON")
-        workbench_db.apply_migrations(database)
-    database.close()
-`,
-      fileURLToPath(new URL("../../scripts", import.meta.url)),
-      ...paths,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(result.status, 0, result.stderr || String(result.error));
-}
 
 test("Node initialization leaves repository migration semantics to the Python consumer", async (t) => {
   const checks: { path: string; check: () => void }[] = [];
